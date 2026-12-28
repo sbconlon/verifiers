@@ -27,6 +27,11 @@ ELICIT_DEFAULT = (
 # model continues it (vLLM continue_final_message). Both take {action}.
 PREFILL_MARK = "<<prefill>>"
 
+# Online branching (plan/arm-redesign Phase 4c, D-16): the reasoning of a forced
+# step is never asked for by an instruction. The assistant turn is prefilled
+# with this opening under the natural prompt and the model continues it.
+PREFILL_DEFAULT = PREFILL_MARK + "<think>I will now {action}"
+
 # Case-insensitive regexes; an elicited block matching any is rejected ("leak").
 LEAK_DEFAULT = [
     r"\bdecided\b",

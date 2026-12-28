@@ -908,3 +908,298 @@ def test_prefill_variant_cycles_through_synthesize_block():
     assert syn.attempt_log[2]["variant"] == 1 and syn.attempt_log[2]["accepted"] == "weak"
     # the scored reasoning is prefill + continuation, under the natural prompt ids
     assert seen[-1]["prompts"][0][:3] == node.o_ids
+
+
+# ---------------------------------------------------------------------------
+# Online branching (plan/arm-redesign Phase 4c): a seed that names the forced
+# action only. The env samples the policy's own reasoning at the root, records
+# pi_hat of the forced action, finds a reasoning for it (own block, else
+# prefill), scores the step's tokens and installs it as the first step.
+# ---------------------------------------------------------------------------
+
+import types  # noqa: E402
+
+from environments.alfworld.branching import PREFILL_DEFAULT  # noqa: E402
+
+DRESSER = "go to dresser 1"
+# Two sampled blocks at the root (after "go to desk 1"): neither leads to the dresser.
+ONLINE_BLOCKS = [
+    "<think>open it</think>\n<action>open drawer 1</action>",
+    "<think>look around</think>\n<action>look</action>",
+]
+# Raw logp rows over ADM1 = [open drawer 1, go to dresser 1, look]
+ONLINE_RAW = [[-0.2, -3.0, -2.5], [-2.5, -3.5, -0.3]]
+STRONG_ROW = [-3.0, -0.1, -4.0]  # the dresser tops it at about 0.93
+CONT = " to check it.</think>\n<action>go to dresser 1</action>"
+
+
+class _TokClient:
+    """Scripted /v1/completions scorer: one log-probability per prompt position,
+    keyed by the token id at that position (position 0 has none)."""
+
+    def __init__(self, base=-0.25):
+        self.calls = []
+        self.base = base
+
+    def lp(self, pos):
+        return self.base - 0.001 * pos
+
+    async def post(self, path, body=None, cast_to=None):
+        self.calls.append({"path": path, "body": body})
+        (ids,) = body["prompt"]
+        plp = [None] + [{str(t): {"logprob": self.lp(pos)}} for pos, t in enumerate(ids) if pos > 0]
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(index=0, prompt_logprobs=plp)])
+
+
+class _OnlineClient(_StrictClient):
+    def __init__(self, scripts, prompt_ids=(1, 2, 3)):
+        super().__init__(scripts, prompt_ids=prompt_ids)
+        self.token_client = _TokClient()
+
+
+def _online_seed(**over):
+    seed = {
+        "job_id": "s3-j0",
+        "actions_prefix": ["go to desk 1"],
+        "expected_obs": _fmt("You are at the desk.", ADM1),
+        "forced_action": DRESSER,
+        "turn": 1,
+    }
+    seed.update(over)
+    return seed
+
+
+def _root_prompt():
+    c0 = "<think>desk first</think>\n<action>go to desk 1</action>"
+    return _trunk_prompt() + [_AssistantMessage(c0), _UserMessage(_fmt("You are at the desk.", ADM1))]
+
+
+def _online_state(seed, client):
+    state = _state(_root_prompt(), seed)
+    state.update(client=client, model="m", sampling_args={k: (dict(v) if isinstance(v, dict) else v) for k, v in BLOCK_ARGS.items()})
+    return state
+
+
+def _online(scripts, rows, seed=None, **attrs):
+    engine = _Engine(SCRIPT)
+    env = _seeded_env(engine, **{"num_reasoning_blocks": 2, "max_turns": 15, **attrs})
+    seen = []
+    env._score_continuations = _scorer([list(r) for r in rows], seen)
+    client = _OnlineClient([list(s) for s in scripts])
+    state = _online_state(seed or _online_seed(), client)
+    return env, engine, client, state, seen
+
+
+def test_online_seed_builds_the_forced_step_and_leaves_the_engine_at_the_root():
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS, [CONT]], ONLINE_RAW + [STRONG_ROW])
+    out = asyncio.run(env.setup_state(state))
+    # replayed to the root and no further: the loop executes the forced action
+    assert engine.steps == ["go to desk 1"]
+    assert out["alf_env"] is engine and out["final_env_response"] is None
+    assert out["_last_admissible_commands"] == ADM1
+    assert out["_branch_turn_offset"] == 1
+    assert out["branch"]["online"] is True and out["branch"]["job_id"] == "s3-j0"
+    assert out["prompt"] == _root_prompt()  # nothing appended to the conversation
+    (step,) = out["trajectory"]
+    text = "<think>I will now go to dresser 1 to check it.</think>\n<action>go to dresser 1</action>"
+    assert step["prompt"] == _root_prompt()
+    assert len(step["completion"]) == 1 and step["completion"][0].role == "assistant"
+    assert step["completion"][0].content == text
+    assert step["trajectory_id"] == "br" and step["response"] is None
+    assert step["extras"]["executed_action"] == DRESSER
+    assert step["extras"]["admissible_actions"] == ADM1
+    b = step["extras"]["branch"]
+    assert b["forced"] is True and b["prefilled"] is True and b["block_source"] == "elicited"
+    assert b["attempts"] == 1 and b["n_blocks"] == 2 and b["block_idx"] is None
+    assert b["p_accept"] == pytest.approx(_softmax(STRONG_ROW)[1])
+    # node generation: one request of n = m at the training args, no greedy one
+    assert [c["sampling_args"]["n"] for c in client.calls] == [2, 1]
+    assert client.calls[0]["sampling_args"]["temperature"] == pytest.approx(0.8)
+    assert client.calls[0]["prompt"] == _root_prompt()
+
+
+def test_online_pi_hat_is_the_nodes_own_estimate_not_the_acceptance():
+    # pi_hat_renorm = False (the training convention): raw sequence probabilities
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS, [CONT]], ONLINE_RAW + [STRONG_ROW], pi_hat_renorm=False)
+    (step,) = asyncio.run(env.setup_state(state))["trajectory"]
+    want = (math.exp(-3.0) + math.exp(-3.5)) / 2
+    assert step["extras"]["pi_hat"] == pytest.approx(want)
+    assert step["extras"]["pi_hat"] != pytest.approx(step["extras"]["branch"]["p_accept"])
+    # pi_hat_renorm = True: the rows normalised over the admissible actions
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS, [CONT]], ONLINE_RAW + [STRONG_ROW], pi_hat_renorm=True)
+    (step,) = asyncio.run(env.setup_state(state))["trajectory"]
+    want = (_softmax(ONLINE_RAW[0])[1] + _softmax(ONLINE_RAW[1])[1]) / 2
+    assert step["extras"]["pi_hat"] == pytest.approx(want)
+
+
+def test_online_own_reasoning_is_preferred_over_prefill():
+    blocks = [ONLINE_BLOCKS[0], "<think>the dresser may hold it</think>\n<action>go to dresser 1</action>"]
+    rows = [ONLINE_RAW[0], [-2.0, -0.9, -1.2]]  # block 1 leads to the dresser below tau
+    env, engine, client, state, seen = _online([blocks], rows)
+    (step,) = asyncio.run(env.setup_state(state))["trajectory"]
+    b = step["extras"]["branch"]
+    assert b["prefilled"] is False and b["block_source"] == "sampled" and b["block_idx"] == 1
+    assert b["attempts"] == 0
+    assert b["p_accept"] == pytest.approx(_softmax(rows[1])[1]) and b["p_accept"] < 0.5
+    assert step["completion"][0].content == blocks[1]
+    assert "I will now" not in step["completion"][0].content
+    assert len(client.calls) == 1  # no prefilled generation was requested
+
+
+def test_online_prefill_keeps_the_best_of_n_and_never_rejects_a_weak_one():
+    conts = [[" a.</think>\n<action>look</action>"], [" b.</think>\n<action>look</action>"], [" c.</think>\n<action>look</action>"]]
+    weak = [[-0.3, -2.0, -2.5], [-1.0, -0.9, -1.4], [-0.4, -1.6, -2.4]]  # dresser p: low, best, middle
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS] + conts, ONLINE_RAW + weak, n_elicit=3)
+    (step,) = asyncio.run(env.setup_state(state))["trajectory"]
+    b = step["extras"]["branch"]
+    assert b["attempts"] == 3 and b["prefilled"] is True
+    assert b["p_accept"] == pytest.approx(_softmax(weak[1])[1])
+    # the kept reasoning is attempt 2's; the action tag is the forced action
+    assert step["completion"][0].content == "<think>I will now go to dresser 1 b.</think>\n<action>go to dresser 1</action>"
+
+
+def test_online_prefill_stops_at_the_first_strong_attempt():
+    conts = [[" a.</think>\n<action>look</action>"], [CONT], [" never asked.</think>\n<action>look</action>"]]
+    rows = ONLINE_RAW + [[-0.3, -2.0, -2.5], STRONG_ROW]
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS] + conts, rows, n_elicit=3)
+    (step,) = asyncio.run(env.setup_state(state))["trajectory"]
+    assert step["extras"]["branch"]["attempts"] == 2
+    assert len(client.scripts) == 1  # the third attempt was never generated
+
+
+def test_online_prefill_sends_the_opening_only_never_an_instruction():
+    # elicit_prompt is the instruction template here: the online path ignores it
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS, [CONT]], ONLINE_RAW + [STRONG_ROW], elicit_prompt=ELICIT_DEFAULT)
+    asyncio.run(env.setup_state(state))
+    sent = client.calls[1]["prompt"]
+    assert sent[:-1] == _root_prompt()
+    assert sent[-1].role == "assistant" and sent[-1].content == "<think>I will now go to dresser 1"
+    assert client.calls[1]["sampling_args"]["extra_body"]["continue_final_message"] is True
+    # an instruction in front of the mark is dropped as well
+    env, engine, client, state, seen = _online(
+        [ONLINE_BLOCKS, [CONT]], ONLINE_RAW + [STRONG_ROW], elicit_prompt="Do {action}.<<prefill>><think>Next: {action}"
+    )
+    (step,) = asyncio.run(env.setup_state(state))["trajectory"]
+    sent = client.calls[1]["prompt"]
+    assert [m.role for m in sent[-2:]] == ["user", "assistant"] and sent[-2] == _root_prompt()[-1]
+    assert step["completion"][0].content.startswith("<think>Next: go to dresser 1 to check it.")
+    assert PREFILL_DEFAULT == "<<prefill>><think>I will now {action}"
+
+
+def test_online_forced_logprobs_cover_every_token_opening_included():
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS, [CONT]], ONLINE_RAW + [STRONG_ROW])
+    (step,) = asyncio.run(env.setup_state(state))["trajectory"]
+    toks = step["tokens"]
+    text = step["completion"][0].content
+    assert toks["prompt_ids"] == [1, 2, 3] and toks["prompt_mask"] == [0, 0, 0]
+    assert toks["completion_ids"] == [ord(c) for c in text] + [999]
+    n = len(toks["completion_ids"])
+    assert toks["completion_mask"] == [1] * n
+    (call,) = client.token_client.calls
+    assert call["path"] == "/v1/completions"
+    # the natural prompt's ids, then the step's own ids: no prefill marker, no instruction
+    assert call["body"]["prompt"] == [[1, 2, 3] + toks["completion_ids"]]
+    assert call["body"]["temperature"] == 1.0 and call["body"]["prompt_logprobs"] == 1
+    want = [client.token_client.lp(3 + i) for i in range(n)]
+    assert toks["completion_logprobs"] == pytest.approx(want)
+    assert all(math.isfinite(v) and v < 0 for v in toks["completion_logprobs"])
+    # the opening's tokens are scored like the rest
+    opening = len("<think>I will now go to dresser 1")
+    assert all(v != 0.0 for v in toks["completion_logprobs"][:opening])
+
+
+def test_online_replay_mismatch_aborts_before_any_model_call():
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS], ONLINE_RAW, seed=_online_seed(expected_obs="something else"))
+    with pytest.raises(_Error, match="replay invariant failed"):
+        asyncio.run(env.setup_state(state))
+    assert engine.closed is True and client.calls == [] and state["trajectory"] == []
+
+
+def test_online_forced_action_must_be_admissible_at_the_root():
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS], ONLINE_RAW, seed=_online_seed(forced_action="take pen 1"))
+    with pytest.raises(_Error, match="replay invariant failed: the forced action"):
+        asyncio.run(env.setup_state(state))
+    assert engine.closed is True and client.calls == []
+
+
+def test_online_no_parsable_attempt_aborts_with_its_own_flag():
+    conts = [[" no tag here"], [" still none"]]
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS] + conts, ONLINE_RAW, n_elicit=2)
+    with pytest.raises(_Error, match="no forced step"):
+        asyncio.run(env.setup_state(state))
+    assert engine.closed is True and state["trajectory"] == []
+
+
+def test_online_seed_requires_its_keys_and_branch_mode():
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS], ONLINE_RAW)
+    bad = _online_seed()
+    del bad["turn"]
+    with pytest.raises(_Error, match="missing keys"):
+        asyncio.run(env.setup_state(_online_state(bad, client)))
+    env.branch_mode = False
+    with pytest.raises(_Error, match="branch_mode"):
+        asyncio.run(env.setup_state(_online_state(_online_seed(), client)))
+
+
+def test_online_continuation_gets_the_turns_left_on_the_clock():
+    # root at turn 12 of 15: the forced step is turn 12, so two more turns fit
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS, [CONT]], ONLINE_RAW + [STRONG_ROW], seed=_online_seed(turn=12))
+    asyncio.run(env.setup_state(state))
+    assert state["_branch_turn_offset"] == 12 and len(state["trajectory"]) == 1
+    assert asyncio.run(env.max_turns_reached(state)) is False
+    state["trajectory"].append({})
+    assert asyncio.run(env.max_turns_reached(state)) is False
+    state["trajectory"].append({})
+    assert asyncio.run(env.max_turns_reached(state)) is True
+
+
+def test_online_forced_action_is_executed_by_the_ordinary_step():
+    env, engine, client, state, seen = _online([ONLINE_BLOCKS, [CONT]], ONLINE_RAW + [STRONG_ROW])
+    asyncio.run(env.setup_state(state))
+    step = state["trajectory"][0]
+    # what the loop does next: the previous turn's prompt and completion go to env_response
+    reply = asyncio.run(env.env_response(list(step["prompt"]) + list(step["completion"]), state))
+    assert engine.steps == ["go to desk 1", DRESSER]
+    assert state["num_admissible"] == 1 and state["num_format_compliant"] == 1
+    assert reply[0].content == _fmt("You are at the dresser.", ADM2B)
+    assert state["_last_admissible_commands"] == ADM2B and state["final_env_response"] is None
+
+
+def test_online_forced_action_that_ends_the_game():
+    seed = _online_seed(
+        actions_prefix=["go to desk 1", "open drawer 1"],
+        expected_obs=_fmt("The drawer is open. You see a pen 1.", ADM2),
+        forced_action="take pen 1",
+        turn=2,
+    )
+    blocks = ["<think>close it</think>\n<action>close drawer 1</action>", "<think>look</think>\n<action>look</action>"]
+    rows = [[-3.0, -0.2, -2.5], [-3.5, -2.5, -0.3], [-0.1, -3.0, -4.0]]
+    env, engine, client, state, seen = _online([blocks, [" at once.</think>\n<action>take pen 1</action>"]], rows, seed=seed)
+    state["prompt"] = _root_prompt() + [
+        _AssistantMessage("<think>open</think>\n<action>open drawer 1</action>"),
+        _UserMessage(_fmt("The drawer is open. You see a pen 1.", ADM2)),
+    ]
+    asyncio.run(env.setup_state(state))
+    step = state["trajectory"][0]
+    asyncio.run(env.env_response(list(step["prompt"]) + list(step["completion"]), state))
+    assert state["won"] is True and state["final_env_response"] is not None
+
+
+def test_score_node_without_the_greedy_block():
+    env = _env()
+    client = _ScriptedClient([BLOCKS[1:]])
+    seen = []
+    env._score_continuations = _scorer([list(r) for r in RAW_NODE[1:]], seen)
+    node = asyncio.run(env.score_node(client, "m", PROMPT, ADM, 3, BLOCK_ARGS, include_greedy=False))
+    assert [c["sampling_args"]["n"] for c in client.calls] == [3]
+    assert len(node.blocks) == 3 and len(seen[0]["prompts"]) == 3 * len(ADM)
+    assert node.lead == ["open drawer 1", "go to desk 1", "go to dresser 1"]
+
+
+def test_offline_seed_still_takes_the_first_mode():
+    engine = _Engine(SCRIPT)
+    env = _seeded_env(engine)
+    out = asyncio.run(env.setup_state(_state(_trunk_prompt(), _seed())))
+    # the prebuilt completion is installed and the engine has stepped the forced action
+    assert engine.steps == ["go to desk 1", "go to dresser 1"] and out["trajectory"] == []
+    assert out["_branch_turn_offset"] == 2 and "online" not in out["branch"]

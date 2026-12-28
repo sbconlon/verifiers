@@ -66,6 +66,7 @@ try:
     from branching import (
         ELICIT_DEFAULT,
         LEAK_DEFAULT,
+        PREFILL_DEFAULT,
         PREFILL_MARK,
         Block,
         NodeScore,
@@ -83,6 +84,7 @@ except ImportError:
     from environments.alfworld.branching import (
         ELICIT_DEFAULT,
         LEAK_DEFAULT,
+        PREFILL_DEFAULT,
         PREFILL_MARK,
         Block,
         NodeScore,
@@ -1053,6 +1055,7 @@ class ALFWorldEnvironment(vf.MultiTurnEnv):
         m: int,
         block_sampling_args: dict,
         greedy_sampling_args: dict | None = None,
+        include_greedy: bool = True,
     ) -> NodeScore:
         """Blocks and rows at a node (branch-schema.md §1; D-5, D-7).
 
@@ -1065,6 +1068,10 @@ class ALFWorldEnvironment(vf.MultiTurnEnv):
         pi_hat_renorm (acceptance asks "which admissible action would the policy
         pick", D-5). A block leads to its row argmax (D-7); ``own`` ranks the
         distinct led-to actions by how many blocks lead to them.
+
+        ``include_greedy=False`` (online branching) skips the greedy response:
+        the node then holds the m sampled blocks only, which are draws of the
+        policy's own reasoning at the training temperature.
         """
         if not admissible:
             raise ValueError("score_node: empty admissible set")
@@ -1077,7 +1084,9 @@ class ALFWorldEnvironment(vf.MultiTurnEnv):
         nstate = self._node_state(client, model, block_sampling_args)
         if greedy_sampling_args is None:
             greedy_sampling_args = {**dict(block_sampling_args or {}), "temperature": 0.0}
-        greedy = await self._generate_node_responses(nstate, prompt_messages, 1, greedy_sampling_args)
+        greedy = []
+        if include_greedy:
+            greedy = await self._generate_node_responses(nstate, prompt_messages, 1, greedy_sampling_args)
         sampled = await self._generate_node_responses(nstate, prompt_messages, m, block_sampling_args)
         responses = list(greedy[:1]) + list(sampled)
 
@@ -1457,6 +1466,10 @@ class ALFWorldEnvironment(vf.MultiTurnEnv):
         """
         if not getattr(self, "branch_mode", False):
             raise vf.Error("branch_seed present but the env was not loaded with branch_mode=True")
+        if seed.get("forced_completion") is None:
+            # Online branching (plan/arm-redesign Phase 4c): the seed names the
+            # forced action only and the env builds the forced step itself.
+            return await self._setup_state_online_branch(state, seed)
         required = ("actions_prefix", "expected_obs", "forced_action", "forced_completion", "completion_prefix", "turn")
         missing = [k for k in required if k not in seed]
         if missing:
@@ -1517,6 +1530,255 @@ class ALFWorldEnvironment(vf.MultiTurnEnv):
         if done[0]:
             state["won"] = bool(infos["won"][0])
             state["final_env_response"] = [obs_msg]
+        return state
+
+    # ------------------------------------------------------------------
+    # Online branching (plan/arm-redesign, Phase 4c)
+    # ------------------------------------------------------------------
+
+    async def _score_token_logprobs(self, client, o_ids: list[int], completion_ids: list[int], model: str) -> list[float]:
+        """Teacher-forced log-probability of every token of ``completion_ids`` after
+        ``o_ids``, from one /v1/completions scoring call (prompt_logprobs, read by
+        token id, neutral sampling so they are the raw policy's). These are the
+        rollout policy's probabilities of a forced step's tokens, the prefilled
+        opening included; the LLM Trainer's loss reads them (D-16)."""
+        prompt_ids = [int(t) for t in o_ids] + [int(t) for t in completion_ids]
+        body = _build_score_body([prompt_ids], model, 1.0)
+        resp = await client.token_client.post(
+            "/v1/completions", body=body, cast_to=CompletionWithPromptLogprobs
+        )
+        choice = resp.choices[0]
+        out: list[float] = []
+        for pos in range(len(o_ids), len(prompt_ids)):
+            entry = choice.prompt_logprobs[pos][str(prompt_ids[pos])]
+            lp = float(entry["logprob"] if isinstance(entry, Mapping) else entry.logprob)
+            # a finite floor keeps the step serializable and the loss well defined
+            out.append(lp if math.isfinite(lp) else -100.0)
+        return out
+
+    async def synthesize_forced(
+        self,
+        client,
+        model: str,
+        prompt_messages,
+        admissible: list[str],
+        action: str,
+        node: NodeScore,
+        block_sampling_args: dict,
+    ) -> Synthesis:
+        """Reasoning for a forced action during a run (plan/arm-redesign D-15, D-16).
+
+        1. Own reasoning: a sampled block that already leads to ``action`` (its
+           row's argmax) is used as it is, the strongest one first. No prefill.
+        2. Prefill: otherwise the assistant turn is prefilled with the opening of
+           the reasoning under the natural prompt and the model continues it, up
+           to n_elicit times. The attempt with the highest row value at ``action``
+           is kept; an attempt that tops its row at tau or above ends the loop.
+
+        There is no acceptance threshold: every step that parses is used and its
+        strength is recorded in ``p_accept``. ``source`` is "none" only when no
+        attempt gave a reasoning at all.
+        """
+        if action not in admissible:
+            raise ValueError(f"synthesize_forced: {action!r} is not admissible")
+        i_act = admissible.index(action)
+        log: list[dict] = []
+        own = [
+            (float(node.rows[i][i_act]), -i)
+            for i, led in enumerate(node.lead)
+            if led == action and node.texts[i]
+        ]
+        if own:
+            p, neg_i = max(own)
+            i = -neg_i
+            log.append({"stage": "sampled", "block_idx": i, "p": p, "accepted": "own"})
+            return Synthesis(
+                reasoning=node.texts[i],
+                source="sampled",
+                p_accept=p,
+                attempts=0,
+                reject_reasons=[],
+                block_idx=i,
+                completion_text=format_forced_completion(node.texts[i], action),
+                attempt_log=log,
+            )
+
+        # The opening only: an instruction in front of the mark is never sent.
+        configured = self.elicit_prompt if PREFILL_MARK in (self.elicit_prompt or "") else PREFILL_DEFAULT
+        template = PREFILL_MARK + configured.partition(PREFILL_MARK)[2]
+        nstate = self._node_state(client, model, block_sampling_args)
+        self._ensure_tokenizer(nstate)
+        tau = float(self.tau)
+        reasons: list[str] = []
+        best: dict | None = None
+        attempts = 0
+        for _ in range(max(1, int(self.n_elicit))):
+            attempts += 1
+            text = await self.elicit_block(
+                client, model, prompt_messages, action, block_sampling_args, template=template
+            )
+            reasoning = strip_to_reasoning(text)
+            if not reasoning:
+                reasons.append("parse")
+                log.append({"stage": "elicited", "reason": "parse", "text": (text or "")[:300]})
+                continue
+            row = await self._score_row(nstate, node.o_ids, reasoning, admissible)
+            p, rank, top = row_stats(row, admissible, action)
+            entry = {"stage": "elicited", "p": p, "rank": rank, "argmax": top}
+            log.append(entry)
+            if best is None or p > best["p"]:
+                best = {"reasoning": reasoning, "p": p, "entry": entry}
+            if top == action and p >= tau:
+                break
+        if best is None:
+            return Synthesis(
+                reasoning="",
+                source="none",
+                p_accept=0.0,
+                attempts=attempts,
+                reject_reasons=reasons,
+                block_idx=None,
+                completion_text="",
+                attempt_log=log,
+            )
+        best["entry"]["accepted"] = "kept"
+        return Synthesis(
+            reasoning=best["reasoning"],
+            source="elicited",
+            p_accept=float(best["p"]),
+            attempts=attempts,
+            reject_reasons=reasons,
+            block_idx=None,
+            completion_text=format_forced_completion(best["reasoning"], action),
+            attempt_log=log,
+        )
+
+    async def _build_online_forced_step(self, state: vf.State, admissible: list[str], action: str) -> dict:
+        """The forced turn of an online branch, built at the root (D-15 to D-17).
+
+        Samples the policy's own reasoning at the root, records pi_hat of the
+        forced action under it (the env's convention: unnormalised unless
+        pi_hat_renorm), finds a reasoning for the action, and returns the step
+        with the teacher-forced log-probabilities of its tokens.
+        """
+        client = state["client"]
+        model = state["model"]
+        block_args = dict(state.get("sampling_args") or {})
+        prompt = self._messages_from_raw(state["prompt"])
+        m = max(1, int(self.num_reasoning_blocks))
+        node = await self.score_node(client, model, prompt, admissible, m, block_args, include_greedy=False)
+
+        # pi_hat(forced action | root) under the policy's own reasoning. None of
+        # these blocks produced the forced step, so none is left out. The node's
+        # rows are normalised over the admissible set; row * mass is the raw
+        # sequence probability the training rollouts use (pi_hat_renorm = False).
+        i_act = admissible.index(action)
+        renorm = bool(getattr(self, "pi_hat_renorm", True))
+        values = [
+            float(row[i_act]) if renorm else float(row[i_act]) * float(mass)
+            for row, mass in zip(node.rows, node.masses)
+        ]
+        pi_hat = sum(values) / len(values)
+
+        syn = await self.synthesize_forced(client, model, prompt, admissible, action, node, block_args)
+        if syn.source == "none":
+            raise vf.Error(f"no forced step: no attempt gave a reasoning for {action!r}")
+
+        o_ids = [int(t) for t in node.o_ids]
+        trunk_like = {"prompt": prompt, "tokens": {"prompt_ids": o_ids, "prompt_mask": [0] * len(o_ids)}}
+        step = self.build_forced_step(trunk_like, syn, action, str(state.get("trajectory_id")), admissible, model)
+        # Inside the rollout the turn is read like a generated one: message
+        # objects, so env_response parses the forced action from it.
+        step["prompt"] = list(prompt)
+        step["completion"] = [vf.AssistantMessage(content=syn.completion_text)]
+        ids = step["tokens"]["completion_ids"]
+        scoring_client = self._node_state(client, model, block_args)["client"]
+        step["tokens"]["completion_logprobs"] = await self._score_token_logprobs(scoring_client, o_ids, ids, model)
+        step["extras"]["pi_hat"] = float(pi_hat)
+        step["extras"]["branch"] = {
+            "forced": True,
+            "block_source": syn.source,
+            "prefilled": syn.source == "elicited",
+            "p_accept": float(syn.p_accept),
+            "block_idx": syn.block_idx,
+            "attempts": int(syn.attempts),
+            "n_blocks": len(node.rows),
+        }
+        return step
+
+    async def _setup_state_online_branch(self, state: vf.State, seed: dict) -> vf.State:
+        """Seeded entry for a branch played during a run (plan/arm-redesign Phase 4c).
+
+        The seed names the forced action and carries no prebuilt step. The env
+        replays the game to the root, checks the replay invariant, builds the
+        forced step there and installs it as the first step of the trajectory.
+        The engine is not stepped here: the ordinary loop reads the forced step
+        as the previous turn, so env_response executes the forced action like
+        any generated one. ``_branch_turn_offset`` counts the turns before the
+        root, so the continuation gets the turns left on the source's clock.
+
+        The example's prompt is the source's windowed prompt at the root, so the
+        conversation needs no prefix: prompt, forced turn, new observation.
+        """
+        required = ("actions_prefix", "expected_obs", "forced_action", "turn")
+        missing = [k for k in required if k not in seed]
+        if missing:
+            raise vf.Error(f"branch_seed missing keys: {missing}")
+        action = str(seed["forced_action"])
+
+        game_file = state["info"]["game_file"]
+        tw_env, obs, infos = await self._reset_engine(game_file)
+
+        def _step(a):
+            with _TW_PARSE_LOCK:
+                return self._engine_call(tw_env, "step", [a])
+
+        try:
+            for i, a in enumerate(list(seed["actions_prefix"])):
+                obs, _reward, done, infos = await asyncio.wait_for(
+                    asyncio.to_thread(_step, a), timeout=120.0
+                )
+                if done[0]:
+                    raise vf.Error(
+                        f"replay invariant failed: episode ended at prefix step {i} ({a!r})"
+                    )
+            admissible = list(infos["admissible_commands"][0])
+            got = self._format_obs(obs[0], admissible)
+            if got != seed["expected_obs"]:
+                raise vf.Error(
+                    "replay invariant failed: the observation at the root differs from the trunk's"
+                )
+            if action not in admissible:
+                raise vf.Error(
+                    f"replay invariant failed: the forced action {action!r} is not admissible at the root"
+                )
+            forced_step = await self._build_online_forced_step(state, admissible, action)
+        except BaseException:
+            try:
+                tw_env.close()
+            except Exception:
+                pass
+            raise
+
+        state["alf_env"] = tw_env
+        state["won"] = False
+        state["context_truncated"] = False
+        state["context_truncated_at_turn"] = None
+        state["context_evictions"] = 0
+        state["num_admissible"] = 0
+        state["num_format_compliant"] = 0
+        # what the policy would have seen at the root: env_response compares the
+        # forced action against it, as for any turn
+        state["_last_admissible_commands"] = admissible
+        state["_branch_turn_offset"] = int(seed["turn"])
+        state["branch"] = {
+            "job_id": seed.get("job_id"),
+            "turn": int(seed["turn"]),
+            "forced_action": action,
+            "replay_ok": True,
+            "online": True,
+        }
+        state["trajectory"].append(forced_step)
         return state
 
     @vf.stop
