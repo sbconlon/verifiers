@@ -1009,7 +1009,8 @@ def test_online_seed_builds_the_forced_step_and_leaves_the_engine_at_the_root():
     assert step["extras"]["executed_action"] == DRESSER
     assert step["extras"]["admissible_actions"] == ADM1
     b = step["extras"]["branch"]
-    assert b["forced"] is True and b["prefilled"] is True and b["block_source"] == "elicited"
+    assert b["forced"] is True and b["online"] is True
+    assert b["prefilled"] is True and b["block_source"] == "elicited"
     assert b["attempts"] == 1 and b["n_blocks"] == 2 and b["block_idx"] is None
     assert b["p_accept"] == pytest.approx(_softmax(STRONG_ROW)[1])
     # node generation: one request of n = m at the training args, no greedy one

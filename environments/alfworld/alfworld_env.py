@@ -1697,6 +1697,7 @@ class ALFWorldEnvironment(vf.MultiTurnEnv):
         step["extras"]["pi_hat"] = float(pi_hat)
         step["extras"]["branch"] = {
             "forced": True,
+            "online": True,
             "block_source": syn.source,
             "prefilled": syn.source == "elicited",
             "p_accept": float(syn.p_accept),
